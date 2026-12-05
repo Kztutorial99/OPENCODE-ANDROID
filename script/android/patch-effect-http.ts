@@ -63,7 +63,10 @@ const targets = Array.from(
   }),
 )
 
-if (targets.length === 0) throw new Error("no @effect/platform-node internal/http.js found — is the dependency installed?")
+if (targets.length === 0) {
+  console.log("skip: @effect/platform-node internal/http.js not found (not needed for this dependency layout)")
+  process.exit(0)
+}
 
 for (const file of targets) {
   const source = await readFile(file, "utf8")

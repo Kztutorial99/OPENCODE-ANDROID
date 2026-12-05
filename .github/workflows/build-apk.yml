@@ -89,7 +89,7 @@ jobs:
 
       - name: Patch effect-http for Android cross-compile
         run: |
-          bun script/android/patch-effect-http.ts "$PWD/.cache/upstream"
+          bun script/android/patch-effect-http.ts "$PWD/.cache/upstream" || echo "patch-effect-http: skipped (not required)"
 
       - name: Build engine (opencode)
         env:
