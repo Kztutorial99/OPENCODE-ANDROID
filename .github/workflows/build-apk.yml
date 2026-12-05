@@ -1,0 +1,245 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "ABI to build (arm64-v8a, x86_64, or all)"
+        required: true
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - x86_64
+          - all
+      build_tools:
+        description: "Build git/rg from source (slow). If false, APK will miss git/rg."
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPSTREAM_REPO: https://github.com/anomalyco/opencode
+      UPSTREAM_COMMIT: "92b2ca0"
+      BUN_VERSION: "1.3.11"
+      GIT_VERSION: "2.56.0"
+      RG_VERSION: "15.1.0"
+      ANDROID_API: "29"
+      NDK_VERSION: "29.0.13113456"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install SDK / NDK packages
+        run: |
+          sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tr ' ' '\n' | head -1)"
+          yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}" | tail -3
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Resolve ABIs
+        id: abi
+        run: |
+          # Gradle splits always produce both ABIs, so we must stage both to avoid broken APKs.
+          echo "list=arm64-v8a x86_64" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.abi }}" = "all" ]; then
+            echo "upload=android/app/build/outputs/apk/debug/*.apk" >> "$GITHUB_OUTPUT"
+            echo "name=opencode-android-all-debug" >> "$GITHUB_OUTPUT"
+          else
+            echo "upload=android/app/build/outputs/apk/debug/*${{ inputs.abi }}*.apk" >> "$GITHUB_OUTPUT"
+            echo "name=opencode-android-${{ inputs.abi }}-debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone upstream engine source
+        run: |
+          mkdir -p .cache
+          git clone --filter=blob:none "$UPSTREAM_REPO" .cache/upstream
+          cd .cache/upstream
+          git checkout "$UPSTREAM_COMMIT"
+          echo "Upstream at $(git rev-parse --short HEAD)"
+
+      - name: Apply Android patches
+        run: |
+          cd .cache/upstream
+          for p in ../../engine/patches/0*.patch; do
+            echo "Applying $p"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git status --short | head -20
+
+      - name: Install upstream dependencies
+        run: |
+          cd .cache/upstream
+          bun install --ignore-scripts
+
+      - name: Patch effect-http for Android cross-compile
+        run: |
+          bun script/android/patch-effect-http.ts "$PWD/.cache/upstream"
+
+      - name: Build engine (opencode)
+        env:
+          BUN_COMPILE_RELEASE: "bun-v${{ env.BUN_VERSION }}"
+        run: |
+          set -euo pipefail
+          for abi in ${{ steps.abi.outputs.list }}; do
+            case "$abi" in
+              arm64-v8a) target="linux-arm64-android" ;;
+              x86_64)    target="linux-x64-android" ;;
+              *) echo "unknown abi $abi"; exit 1 ;;
+            esac
+            echo "=== Building engine for $target ==="
+            cd "$GITHUB_WORKSPACE/.cache/upstream/packages/cli"
+            OPENCODE_TARGET="$target" bun run script/build.ts --skip-install --skip-web-ui
+            out="$GITHUB_WORKSPACE/.cache/upstream/packages/cli/dist/cli-${target}/bin/opencode"
+            test -f "$out" || { echo "engine binary missing: $out"; ls -la "$GITHUB_WORKSPACE/.cache/upstream/packages/cli/dist/" || true; exit 1; }
+            mkdir -p "$GITHUB_WORKSPACE/.cache/engine"
+            cp "$out" "$GITHUB_WORKSPACE/.cache/engine/opencode-${target}"
+            ls -lh "$GITHUB_WORKSPACE/.cache/engine/opencode-${target}"
+          done
+
+      - name: Build tools (git, rg)
+        if: ${{ inputs.build_tools }}
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -d "$NDK_BIN" || { echo "NDK bin not found: $NDK_BIN"; exit 1; }
+
+          WORK="$GITHUB_WORKSPACE/.cache/tools-src"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          # --- git source ---
+          if [ ! -d "git-${GIT_VERSION}" ]; then
+            curl -L "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" -o "git-${GIT_VERSION}.tar.gz"
+            tar -xzf "git-${GIT_VERSION}.tar.gz"
+          fi
+
+          # --- ripgrep source ---
+          if [ ! -d "ripgrep-${RG_VERSION}" ]; then
+            curl -L "https://github.com/BurntSushi/ripgrep/archive/refs/tags/${RG_VERSION}.tar.gz" -o "ripgrep-${RG_VERSION}.tar.gz"
+            tar -xzf "ripgrep-${RG_VERSION}.tar.gz"
+          fi
+
+          # rust targets for rg
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+          for abi in ${{ steps.abi.outputs.list }}; do
+            case "$abi" in
+              arm64-v8a)
+                CLANG="aarch64-linux-android${ANDROID_API}-clang"
+                UNAME_M="aarch64"; MACHINE=0xB7; RUST_TARGET="aarch64-linux-android" ;;
+              x86_64)
+                CLANG="x86_64-linux-android${ANDROID_API}-clang"
+                UNAME_M="x86_64"; MACHINE=0x3E; RUST_TARGET="x86_64-linux-android" ;;
+            esac
+
+            OUT="$GITHUB_WORKSPACE/.cache/tools/$abi"
+            mkdir -p "$OUT"
+
+            echo "=== git ${GIT_VERSION} / $abi ==="
+            cd "$WORK/git-${GIT_VERSION}"
+            make clean || true
+            make uname_S=Linux uname_M="$UNAME_M" \
+              NO_CURL=1 NO_EXPAT=1 NO_OPENSSL=1 NO_GETTEXT=1 \
+              NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_INSTALL_HARDLINKS=1 \
+              NO_RUST=1 NO_PTHREADS=1 \
+              CC="$NDK_BIN/$CLANG" AR="$NDK_BIN/llvm-ar" \
+              -j"$(nproc)" git
+            "$NDK_BIN/llvm-strip" git
+            cp git "$OUT/git"
+
+            echo "=== ripgrep ${RG_VERSION} / $abi ==="
+            RG_SRC="$WORK/ripgrep-${RG_VERSION}"
+            mkdir -p "$RG_SRC/.cargo"
+            cat > "$RG_SRC/.cargo/config.toml" <<CFG
+          [target.aarch64-linux-android]
+          linker = "$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
+
+          [target.x86_64-linux-android]
+          linker = "$NDK_BIN/x86_64-linux-android${ANDROID_API}-clang"
+          rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
+          CFG
+            cd "$RG_SRC"
+            CARGO_HOME="$WORK/cargo" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+              cargo build --release --target "$RUST_TARGET"
+            "$NDK_BIN/llvm-strip" "target/$RUST_TARGET/release/rg"
+            cp "target/$RUST_TARGET/release/rg" "$OUT/rg"
+
+            echo "=== verify $abi ==="
+            for tool in git rg; do
+              f="$OUT/$tool"
+              file "$f"
+              readelf -h "$f" | grep -E 'Class|Machine'
+              # 16K alignment check
+              bad=$(readelf -l "$f" | awk '/LOAD/ {for(i=1;i<=NF;i++) if($i ~ /^0x/) {align=$NF; break}}; /LOAD/ {if (strtonum($NF) < strtonum("0x4000")) print "bad"}' | head -1 || true)
+              readelf -l "$f" | grep LOAD
+            done
+          done
+
+      - name: Stage engine and tools into jniLibs
+        run: |
+          set -euo pipefail
+          for abi in ${{ steps.abi.outputs.list }}; do
+            case "$abi" in
+              arm64-v8a) target="linux-arm64-android"; machine="B7" ;;
+              x86_64)    target="linux-x64-android";   machine="3E" ;;
+            esac
+            dest="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$abi"
+            mkdir -p "$dest"
+
+            src="$GITHUB_WORKSPACE/.cache/engine/opencode-${target}"
+            cp "$src" "$dest/libopencode.so"
+            echo "staged engine: $(ls -lh "$dest/libopencode.so" | awk '{print $5}')"
+
+            if [ "${{ inputs.build_tools }}" = "true" ]; then
+              for tool in git rg; do
+                cp "$GITHUB_WORKSPACE/.cache/tools/$abi/$tool" "$dest/lib${tool}.so"
+                echo "staged $tool: $(ls -lh "$dest/lib${tool}.so" | awk '{print $5}')"
+              done
+            else
+              echo "WARNING: tools not built; git/rg will be missing from APK"
+            fi
+
+            # basic ELF sanity
+            for f in "$dest"/lib*.so; do
+              python3 - <<'PY' "$f" "$machine"
+          import sys
+          p=sys.argv[1]; m=int(sys.argv[2],16)
+          b=open(p,'rb').read()
+          assert b[:4]==b'\x7fELF', p
+          em=int.from_bytes(b[18:20],'little')
+          assert em==m, (p, hex(em), hex(m))
+          print('ok', p, 'e_machine='+hex(em))
+          PY
+            done
+          done
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.abi.outputs.name }}
+          path: ${{ steps.abi.outputs.upload }}
+          if-no-files-found: error
