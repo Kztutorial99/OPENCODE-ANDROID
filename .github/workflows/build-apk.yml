@@ -72,6 +72,17 @@ jobs:
           git checkout "$UPSTREAM_COMMIT"
           echo "Upstream at $(git rev-parse --short HEAD)"
 
+      - name: Resolve engine version
+        id: engine
+        run: |
+          # The hosted free tier rejects builds whose User-Agent reports a
+          # 0.0.0-<channel>-* version (e.g. the "detached" channel a pinned
+          # commit produces). Build as the released version instead.
+          version="$(node -p "require('./.cache/upstream/packages/cli/package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=latest" >> "$GITHUB_OUTPUT"
+          echo "Engine version: $version (channel: latest)"
+
       - name: Apply Android patches
         run: |
           cd .cache/upstream
@@ -94,6 +105,8 @@ jobs:
       - name: Build engine (opencode)
         env:
           BUN_COMPILE_RELEASE: "bun-v${{ env.BUN_VERSION }}"
+          OPENCODE_VERSION: ${{ steps.engine.outputs.version }}
+          OPENCODE_CHANNEL: ${{ steps.engine.outputs.channel }}
         run: |
           set -euo pipefail
           for abi in ${{ steps.abi.outputs.list }}; do
