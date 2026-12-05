@@ -8,11 +8,16 @@ import dev.bidzz.opencode.core.engine.EngineEnvironment
 import dev.bidzz.opencode.core.engine.EngineStartupException
 import dev.bidzz.opencode.core.engine.EngineStatus
 import dev.bidzz.opencode.core.engine.ProcessManager
+import dev.bidzz.opencode.e2b.E2bSettings
+import dev.bidzz.opencode.engine.EngineConfigStore
 import dev.bidzz.opencode.service.EngineService
 import dev.bidzz.opencode.workspace.WorkspaceStore
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 
 /**
  * Owns the process supervisor for the app's lifetime.
@@ -38,11 +43,23 @@ class OpenCodeApplication : Application() {
     lateinit var workspaceStore: WorkspaceStore
         private set
 
+    /** E2B shell-mode settings; its key is exported into the engine environment on start. */
+    lateinit var e2bSettings: E2bSettings
+        private set
+
+    /** The engine config file the app merges into (providers, E2B plugin entry). */
+    lateinit var engineConfigStore: EngineConfigStore
+        private set
+
     /**
      * The engine's directory layout. Exposed because the config file the app writes
      * lives inside it, and duplicating those paths here would let the two drift.
      */
     lateinit var engineEnvironment: EngineEnvironment
+        private set
+
+    /** Resolved engine binary, kept for the bundled `git` used to prepare an E2B workspace. */
+    var engineBinary: EngineBinary? = null
         private set
 
     /**
@@ -85,16 +102,24 @@ class OpenCodeApplication : Application() {
 
         val nativeLibraryDir = File(applicationInfo.nativeLibraryDir)
         workspaceStore = WorkspaceStore(this)
+        e2bSettings = E2bSettings(this)
         engineApi = dev.bidzz.opencode.api.EngineApi { workspaceStore.resolve().absolutePath }
 
-        // The environment reads the workspace through this lambda on every access,
-        // so changing the project does not require a new supervisor or a new
+        // The environment reads the workspace and the E2B settings through lambdas on
+        // every access, so changing either does not require a new supervisor or a new
         // engine home. The engine's own state must not live inside the project.
-        engineEnvironment = EngineEnvironment(filesDir, cacheDir) { workspaceStore.resolve() }
+        engineEnvironment = EngineEnvironment(
+            filesDir,
+            cacheDir,
+            { workspaceStore.resolve() },
+            { e2bSettings.environment() },
+        )
+        engineConfigStore = EngineConfigStore(engineEnvironment.configHome)
         val environment = engineEnvironment
 
         try {
             val binary = EngineBinary.resolve(nativeLibraryDir, filesDir)
+            engineBinary = binary
             processManager = ProcessManager(binary, environment)
             Log.i(TAG, "engine resolved at ${binary.executable.absolutePath}")
             Log.i(TAG, "workspace: ${environment.workspace.absolutePath}")
@@ -142,6 +167,85 @@ class OpenCodeApplication : Application() {
         Log.i(TAG, "workspace switched to ${dir.absolutePath}, restarting engine")
         sendToService(EngineService.ACTION_RESTART)
         return true
+    }
+
+    /**
+     * Turns E2B shell mode on or off.
+     *
+     * Enabling requires a key and a git repository: the plugin refuses to sync a
+     * folder that is not one, and without a key it fails at the first sandbox
+     * creation. A folder that is not a repository is initialised here, because the
+     * alternative is a working sandbox that reports every command as failed.
+     *
+     * The environment (key) is read at process start, so the engine is restarted
+     * after the config write. Settings are only persisted when the write succeeds;
+     * otherwise the switch would claim a state the engine never saw.
+     */
+    suspend fun setE2bEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val result = runCatching {
+            if (enabled) {
+                check(e2bSettings.hasKey) { "E2B API key is not set" }
+                check(!engineConfigStore.isShadowed()) { "opencode.jsonc overrides the app config" }
+                ensureGitRepository(engineEnvironment.workspace)
+                engineConfigStore.setPlugin(E2bSettings.PACKAGE, e2bSettings.pluginOptions())
+            } else {
+                engineConfigStore.removePlugin(E2bSettings.PACKAGE)
+            }
+        }
+        if (result.isSuccess) {
+            e2bSettings.enabled = enabled
+            restartEngine()
+        }
+        result
+    }
+
+    /**
+     * Rewrites the plugin entry after a key, region or template change.
+     *
+     * A disabled integration has nothing to reapply: its key is not in the engine
+     * environment and its plugin entry was already removed.
+     */
+    suspend fun reapplyE2b(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!e2bSettings.enabled) return@withContext Result.success(Unit)
+        setE2bEnabled(true)
+    }
+
+    /**
+     * Runs `git init` in [dir] when it is not inside any repository.
+     *
+     * Checking the whole tree (not just `dir/.git`) matters: a project opened from a
+     * subdirectory of an existing repository already has a root, and initialising a
+     * nested repository there would hide that history from the sandbox sync.
+     */
+    private fun ensureGitRepository(dir: File) {
+        val binary = engineBinary ?: throw IOException("Engine binary is unavailable")
+        val git = File(binary.toolBinDir, "git")
+        if (!git.exists()) throw IOException("Bundled git is missing")
+
+        fun run(vararg args: String): Pair<Int, String> = ProcessBuilder(git.absolutePath, *args)
+            .directory(dir)
+            .redirectErrorStream(true)
+            .apply {
+                val env = environment()
+                env["HOME"] = engineEnvironment.home.absolutePath
+                env["TMPDIR"] = engineEnvironment.tmp.absolutePath
+                env["PATH"] = "${binary.toolBinDir.absolutePath}:/system/bin:/system/xbin"
+                env["GIT_TERMINAL_PROMPT"] = "0"
+            }
+            .start()
+            .let { process ->
+                val output = process.inputStream.bufferedReader().use { it.readText() }
+                process.waitFor() to output
+            }
+
+        val (code, _) = run("rev-parse", "--show-toplevel")
+        if (code == 0) return
+
+        val (initCode, initOutput) = run("init", "--quiet")
+        if (initCode != 0) {
+            throw IOException("git init failed ($initCode): ${initOutput.takeLast(500)}")
+        }
+        Log.i(TAG, "initialised git repository in ${dir.absolutePath}")
     }
 
     /**

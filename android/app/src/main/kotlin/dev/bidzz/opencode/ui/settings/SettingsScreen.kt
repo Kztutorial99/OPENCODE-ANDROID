@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
@@ -25,14 +27,19 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.bidzz.opencode.AppLanguage
@@ -41,6 +48,7 @@ import dev.bidzz.opencode.R
 import dev.bidzz.opencode.core.design.OpenCodeTheme
 import dev.bidzz.opencode.core.design.OpenCodeTypography
 import dev.bidzz.opencode.core.engine.EngineState
+import dev.bidzz.opencode.e2b.E2bRegion
 import dev.bidzz.opencode.ui.CardGroup
 import dev.bidzz.opencode.ui.Glyph
 import dev.bidzz.opencode.ui.GlyphIcon
@@ -50,6 +58,7 @@ import dev.bidzz.opencode.ui.chat.Mascot
 import dev.bidzz.opencode.ui.LocalizedAlertDialog
 import dev.bidzz.opencode.ui.RowDivider
 import dev.bidzz.opencode.ui.ScreenScaffold
+import kotlinx.coroutines.launch
 
 /**
  * Settings.
@@ -81,6 +90,47 @@ fun SettingsScreen(
     var introOn by remember { mutableStateOf(Intro.enabled(context)) }
     var mascotOn by remember { mutableStateOf(Mascot.enabled(context)) }
     var outfit by remember { mutableStateOf(Mascot.outfit(context)) }
+
+    val e2b = app.e2bSettings
+    var e2bEnabled by remember { mutableStateOf(e2b.enabled) }
+    var e2bKeySet by remember { mutableStateOf(e2b.hasKey) }
+    var e2bRegion by remember { mutableStateOf(e2b.region) }
+    var e2bTemplate by remember { mutableStateOf(e2b.template) }
+    var e2bBusy by remember { mutableStateOf(false) }
+    var e2bError by remember { mutableStateOf(false) }
+    var e2bKeyDialog by remember { mutableStateOf(false) }
+    var e2bRegionDialog by remember { mutableStateOf(false) }
+    var e2bTemplateDialog by remember { mutableStateOf(false) }
+    var e2bEnableAfterKey by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    fun applyE2b(enabled: Boolean) {
+        if (e2bBusy) return
+        if (enabled && !e2bKeySet) {
+            // Ask for the key first, then finish the tap that needed it.
+            e2bEnableAfterKey = true
+            e2bKeyDialog = true
+            return
+        }
+        e2bBusy = true
+        e2bError = false
+        scope.launch {
+            val result = app.setE2bEnabled(enabled)
+            e2bBusy = false
+            if (result.isSuccess) e2bEnabled = enabled else e2bError = true
+        }
+    }
+
+    fun reapplyE2b() {
+        if (!e2bEnabled || e2bBusy) return
+        e2bBusy = true
+        e2bError = false
+        scope.launch {
+            val result = app.reapplyE2b()
+            e2bBusy = false
+            if (result.isFailure) e2bError = true
+        }
+    }
 
     ScreenScaffold(title = stringResource(R.string.settings_title), onBack = onBack) {
         Column(
@@ -137,6 +187,47 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_mcp_title),
                     subtitle = stringResource(R.string.settings_mcp_body),
                     onClick = onMcp,
+                )
+            }
+
+            Section(R.string.settings_section_sandbox) {
+                SettingsRow(
+                    glyph = Glyph.Terminal,
+                    title = stringResource(R.string.settings_e2b_title),
+                    subtitle = stringResource(
+                        if (e2bError) R.string.settings_e2b_failed else R.string.settings_e2b_body,
+                    ),
+                    value = if (e2bBusy) {
+                        stringResource(R.string.common_loading)
+                    } else {
+                        stringResource(if (e2bEnabled) R.string.settings_on else R.string.settings_off)
+                    },
+                    valueColor = if (e2bEnabled) colors.success else colors.onSurfaceMuted,
+                    onClick = { applyE2b(!e2bEnabled) },
+                )
+                SettingsRow(
+                    glyph = Glyph.Sliders,
+                    title = stringResource(R.string.settings_e2b_key),
+                    value = stringResource(
+                        if (e2bKeySet) R.string.settings_e2b_key_set else R.string.settings_e2b_key_missing,
+                    ),
+                    valueColor = if (e2bKeySet) colors.success else colors.warning,
+                    onClick = { e2bKeyDialog = true },
+                    divider = true,
+                )
+                SettingsRow(
+                    glyph = Glyph.Globe,
+                    title = stringResource(R.string.settings_e2b_region),
+                    value = regionLabel(e2bRegion),
+                    onClick = { e2bRegionDialog = true },
+                    divider = true,
+                )
+                SettingsRow(
+                    glyph = Glyph.File,
+                    title = stringResource(R.string.settings_e2b_template),
+                    subtitle = stringResource(R.string.settings_e2b_template_body),
+                    value = e2bTemplate,
+                    onClick = { e2bTemplateDialog = true },
                 )
             }
 
@@ -208,6 +299,60 @@ fun SettingsScreen(
                 if (chosen != language) onLanguageChange(chosen)
             },
             onDismiss = { pickingLanguage = false },
+        )
+    }
+
+    if (e2bKeyDialog) {
+        E2bKeyDialog(
+            current = e2b.apiKey,
+            onSave = { key ->
+                e2bKeyDialog = false
+                val trimmed = key.trim()
+                val changed = trimmed != e2b.apiKey
+                val enableNow = e2bEnableAfterKey
+                e2bEnableAfterKey = false
+                e2b.apiKey = trimmed
+                e2bKeySet = trimmed.isNotBlank()
+                when {
+                    // A key is required to run; clearing it while on turns the mode off
+                    // rather than leaving a plugin with no credential behind.
+                    trimmed.isBlank() -> if (e2bEnabled) applyE2b(false)
+                    enableNow -> applyE2b(true)
+                    changed -> reapplyE2b()
+                }
+            },
+            onDismiss = { e2bKeyDialog = false },
+        )
+    }
+
+    if (e2bRegionDialog) {
+        E2bRegionDialog(
+            selected = e2bRegion,
+            onSelect = { chosen ->
+                e2bRegionDialog = false
+                if (chosen != e2bRegion) {
+                    e2bRegion = chosen
+                    e2b.region = chosen
+                    reapplyE2b()
+                }
+            },
+            onDismiss = { e2bRegionDialog = false },
+        )
+    }
+
+    if (e2bTemplateDialog) {
+        E2bTemplateDialog(
+            current = e2bTemplate,
+            onSave = { value ->
+                e2bTemplateDialog = false
+                val chosen = value.trim().ifEmpty { dev.bidzz.opencode.e2b.E2bSettings.DEFAULT_TEMPLATE }
+                if (chosen != e2bTemplate) {
+                    e2bTemplate = chosen
+                    e2b.template = chosen
+                    reapplyE2b()
+                }
+            },
+            onDismiss = { e2bTemplateDialog = false },
         )
     }
 }
@@ -298,6 +443,199 @@ private fun languageLabel(language: AppLanguage): String = stringResource(
         AppLanguage.Indonesian -> R.string.language_indonesian
     },
 )
+
+@Composable
+private fun regionLabel(region: E2bRegion): String = stringResource(
+    when (region) {
+        E2bRegion.UnitedStates -> R.string.settings_e2b_region_us
+        E2bRegion.Europe -> R.string.settings_e2b_region_eu
+        E2bRegion.AsiaPacific -> R.string.settings_e2b_region_apac
+    },
+)
+
+@Composable
+private fun E2bKeyDialog(
+    current: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val spacing = OpenCodeTheme.tokens.spacing
+    var value by remember { mutableStateOf(current) }
+
+    LocalizedAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(R.string.settings_e2b_key),
+                style = OpenCodeTypography.title,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    stringResource(R.string.settings_e2b_key_body),
+                    style = OpenCodeTypography.bodySmall,
+                    color = colors.onSurfaceMuted,
+                )
+                E2bField(
+                    value = value,
+                    placeholder = "e2b_…",
+                    secret = true,
+                    onValueChange = { value = it },
+                    modifier = Modifier.padding(top = spacing.sm),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(value) }) {
+                Text(stringResource(R.string.common_save), color = colors.accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel), color = colors.onSurfaceMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun E2bRegionDialog(
+    selected: E2bRegion,
+    onSelect: (E2bRegion) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val spacing = OpenCodeTheme.tokens.spacing
+
+    LocalizedAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(R.string.settings_e2b_region),
+                style = OpenCodeTypography.title,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column {
+                E2bRegion.entries.forEach { option ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(role = Role.RadioButton) { onSelect(option) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = option == selected,
+                            onClick = null,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = colors.accent,
+                                unselectedColor = colors.onSurfaceMuted,
+                            ),
+                        )
+                        Text(
+                            text = regionLabel(option),
+                            style = OpenCodeTypography.body,
+                            color = colors.onSurface,
+                            modifier = Modifier.padding(start = spacing.md),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel), color = colors.onSurfaceMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun E2bTemplateDialog(
+    current: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val spacing = OpenCodeTheme.tokens.spacing
+    var value by remember { mutableStateOf(current) }
+
+    LocalizedAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(R.string.settings_e2b_template),
+                style = OpenCodeTypography.title,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    stringResource(R.string.settings_e2b_template_body),
+                    style = OpenCodeTypography.bodySmall,
+                    color = colors.onSurfaceMuted,
+                )
+                E2bField(
+                    value = value,
+                    placeholder = dev.bidzz.opencode.e2b.E2bSettings.DEFAULT_TEMPLATE,
+                    onValueChange = { value = it },
+                    modifier = Modifier.padding(top = spacing.sm),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(value) }) {
+                Text(stringResource(R.string.common_save), color = colors.accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel), color = colors.onSurfaceMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun E2bField(
+    value: String,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    secret: Boolean = false,
+    onValueChange: (String) -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val spacing = OpenCodeTheme.tokens.spacing
+    val radius = OpenCodeTheme.tokens.radius
+
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        textStyle = OpenCodeTypography.input.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.accent),
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(radius.sm))
+            .background(colors.surfaceSunken)
+            .padding(spacing.sm),
+        decorationBox = { inner ->
+            if (value.isEmpty()) {
+                Text(placeholder, style = OpenCodeTypography.input, color = colors.onSurfaceFaint)
+            }
+            inner()
+        },
+    )
+}
 
 /** Picks apply at once; there is nothing to confirm, so tapping a choice closes the dialog. */
 @Composable

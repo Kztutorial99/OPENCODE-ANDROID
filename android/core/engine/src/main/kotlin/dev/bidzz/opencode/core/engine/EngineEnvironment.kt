@@ -30,6 +30,7 @@ class EngineEnvironment(
     filesDir: File,
     cacheDir: File,
     private val workspaceProvider: () -> File,
+    private val extraEnvProvider: () -> Map<String, String> = { emptyMap() },
 ) {
     constructor(filesDir: File, cacheDir: File, workspace: File) :
         this(filesDir, cacheDir, { workspace })
@@ -110,6 +111,10 @@ class EngineEnvironment(
         put("LANG", "C.UTF-8")
         // Signals to the engine that it is running under the Android host.
         put("OPENCODE_ANDROID", "1")
+        // Feature secrets (currently E2B). The provider decides what to expose and
+        // returns nothing while the feature is off, so a disabled integration leaves
+        // no key in the engine's environment.
+        putAll(extraEnvProvider())
     }
 
     private fun buildPath(toolBinDir: File?): String =

@@ -3,6 +3,7 @@ package dev.bidzz.opencode.engine
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -106,6 +107,68 @@ class EngineConfigStore(configHome: File) {
         Log.i(TAG, "configured custom provider '$id' -> $baseURL (${models.size} models)")
         return if (File(dir, "opencode.jsonc").exists()) WriteResult.Shadowed(id) else WriteResult.Saved(id)
     }
+
+    /**
+     * Adds or replaces one entry in `plugins`, preserving every other entry.
+     *
+     * The engine accepts a bare package name or `{ package, options }`; an entry with
+     * options is always written so changing a setting cannot leave a stale bare
+     * string behind. Matching on the package name (not the whole object) is what
+     * makes saving twice replace instead of duplicate.
+     */
+    @Throws(IOException::class)
+    fun setPlugin(packageName: String, options: JSONObject?) {
+        val root = readRoot() ?: JSONObject()
+        val plugins = pluginsArray(root)
+        val kept = JSONArray()
+        for (index in 0 until plugins.length()) {
+            val item = plugins.opt(index) ?: continue
+            if (!isPlugin(item, packageName)) kept.put(item)
+        }
+        val entry = JSONObject().put("package", packageName)
+        if (options != null && options.length() > 0) entry.put("options", options)
+        kept.put(entry)
+        root.put("plugins", kept)
+        write(root)
+    }
+
+    /** Removes one package from `plugins`, leaving other entries untouched. */
+    @Throws(IOException::class)
+    fun removePlugin(packageName: String) {
+        val root = readRoot() ?: return
+        if (root.opt("plugins") == null) return
+        val plugins = pluginsArray(root)
+        val kept = JSONArray()
+        for (index in 0 until plugins.length()) {
+            val item = plugins.opt(index) ?: continue
+            if (!isPlugin(item, packageName)) kept.put(item)
+        }
+        root.put("plugins", kept)
+        write(root)
+    }
+
+    private fun pluginsArray(root: JSONObject): JSONArray {
+        val current = root.opt("plugins") ?: return JSONArray()
+        if (current !is JSONArray) {
+            throw IOException("Existing config 'plugins' is not an array")
+        }
+        return current
+    }
+
+    private fun isPlugin(item: Any?, packageName: String): Boolean = when (item) {
+        is String -> item == packageName
+        is JSONObject -> item.optString("package") == packageName
+        else -> false
+    }
+
+    /**
+     * True when a sibling `opencode.jsonc` exists.
+     *
+     * Config discovery picks the last candidate, so that file wins over the one this
+     * class writes. Callers that must actually take effect (the E2B plugin entry) use
+     * this to report the problem instead of claiming the change worked.
+     */
+    fun isShadowed(): Boolean = File(dir, "opencode.jsonc").exists()
 
     private fun readRoot(): JSONObject? {
         if (!file.isFile) return null
