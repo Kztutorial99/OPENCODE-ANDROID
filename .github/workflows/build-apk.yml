@@ -138,14 +138,25 @@ jobs:
           cd "$WORK"
 
           # --- git source ---
+          # kernel.org is frequently unreachable from hosted runners, so GitHub's
+          # archive is the primary source and kernel.org the fallback.
           if [ ! -d "git-${GIT_VERSION}" ]; then
-            curl -L "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" -o "git-${GIT_VERSION}.tar.gz"
+            curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+              "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" \
+              -o "git-${GIT_VERSION}.tar.gz" \
+              || curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+              "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" \
+              -o "git-${GIT_VERSION}.tar.gz"
             tar -xzf "git-${GIT_VERSION}.tar.gz"
+            extracted="$(tar -tzf "git-${GIT_VERSION}.tar.gz" | head -1 | cut -d/ -f1)"
+            [ "$extracted" = "git-${GIT_VERSION}" ] || mv "$extracted" "git-${GIT_VERSION}"
           fi
 
           # --- ripgrep source ---
           if [ ! -d "ripgrep-${RG_VERSION}" ]; then
-            curl -L "https://github.com/BurntSushi/ripgrep/archive/refs/tags/${RG_VERSION}.tar.gz" -o "ripgrep-${RG_VERSION}.tar.gz"
+            curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+              "https://github.com/BurntSushi/ripgrep/archive/refs/tags/${RG_VERSION}.tar.gz" \
+              -o "ripgrep-${RG_VERSION}.tar.gz"
             tar -xzf "ripgrep-${RG_VERSION}.tar.gz"
           fi
 
