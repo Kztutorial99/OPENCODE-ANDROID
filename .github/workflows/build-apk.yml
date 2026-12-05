@@ -148,7 +148,12 @@ jobs:
               "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" \
               -o "git-${GIT_VERSION}.tar.gz"
             tar -xzf "git-${GIT_VERSION}.tar.gz"
-            extracted="$(tar -tzf "git-${GIT_VERSION}.tar.gz" | head -1 | cut -d/ -f1)"
+            # GitHub names the archive prefix after the tag with any leading "v"
+            # stripped; normalise it to git-<version>. List to a file first so
+            # tar is not killed by SIGPIPE from a closing reader under pipefail.
+            tar -tzf "git-${GIT_VERSION}.tar.gz" > "$WORK/.git-tarball.list"
+            extracted="$(head -n1 "$WORK/.git-tarball.list")"
+            extracted="${extracted%%/*}"
             [ "$extracted" = "git-${GIT_VERSION}" ] || mv "$extracted" "git-${GIT_VERSION}"
           fi
 
